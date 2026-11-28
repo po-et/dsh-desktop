@@ -41,7 +41,17 @@ jobs:
           git show --no-patch --format=fuller "$BASE_SHA"
       - name: Install isolated test tools
         run: |
-          npm install --prefix "$RUNNER_TEMP/dsh-media-tools" --no-audit --no-fund electron@44.7.0 vitest@4.1.10 esbuild@0.25.12
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const root = path.join(process.env.RUNNER_TEMP, 'dsh-media-tools')
+          fs.mkdirSync(root, { recursive: true })
+          fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'dsh-media-validation-tools', version: '1.0.0', private: true,
+            dependencies: { electron: '44.7.0', vitest: '4.1.10', esbuild: '0.25.12' } }))
+          NODE
+          cd "$RUNNER_TEMP/dsh-media-tools"
+          npm install --no-audit --no-fund --logs-dir "$RUNNER_TEMP/npm-media-logs"
+          cd "$GITHUB_WORKSPACE"
           node <<'NODE'
           const fs = require('node:fs')
           const path = require('node:path')
@@ -110,7 +120,9 @@ jobs:
         if: always()
         with:
           name: media-red-green-${{ matrix.os }}
-          path: media-evidence/
+          path: |
+            media-evidence/
+            ${{ runner.temp }}/npm-media-logs/
           if-no-files-found: warn
           retention-days: 14
 
@@ -138,14 +150,17 @@ jobs:
       - name: Install project dependencies
         run: npm ci --no-audit --no-fund
       - name: Build project without packaging
+        id: build
         run: npm run build
       - name: Typecheck project
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run typecheck
       - name: Run upstream Windows parallel test group
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-parallel --reporter=verbose
         timeout-minutes: 20
       - name: Run upstream Windows serial test group
-        if: ${{ !cancelled() && success() }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-serial --reporter=verbose
         timeout-minutes: 20
       - name: Confirm generated sources unchanged
