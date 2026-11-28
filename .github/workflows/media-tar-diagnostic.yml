@@ -1,0 +1,78 @@
+name: Fork Windows tar baseline diagnostic
+
+on:
+  push:
+    branches: [ci/media-tar-diagnostic-20261128]
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 947e92763f129529a17f836519487e3f024058be
+  CANDIDATE_SHA: e168eb8f36781d9b31213fc93fd905e67db7f17f
+
+jobs:
+  tar-baseline:
+    if: github.repository == 'po-et/dsh-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 947e92763f129529a17f836519487e3f024058be
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the unchanged project lockfile
+        run: npm ci --no-audit --no-fund
+      - name: Reproduce the Bash tar failure on upstream base
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          command -v tar
+          tar --version
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { spawnSync } from 'node:child_process'
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+          import { resolve } from 'node:path'
+          mkdirSync('tar-evidence', { recursive: true })
+          const result = spawnSync(process.execPath, [resolve('node_modules/vitest/vitest.mjs'), 'run',
+            'test/generation-build-approval.integration.test.js', '--reporter=verbose', '--reporter=json', '--outputFile=tar-evidence/base-bash.json'],
+            { encoding: 'utf8', timeout: 60_000, maxBuffer: 2_000_000 })
+          const log = `${result.stdout}\n${result.stderr}`
+          console.log(log)
+          writeFileSync('tar-evidence/base-bash.log', log)
+          const report = JSON.parse(readFileSync('tar-evidence/base-bash.json', 'utf8'))
+          assert.equal(result.status, 1)
+          assert.equal(report.numFailedTests, 1)
+          assert.match(log, /Cannot connect to C: resolve failed/)
+          NODE
+      - name: Run the same upstream test in its normal PowerShell environment
+        run: |
+          Get-Command tar
+          tar --version
+          node node_modules/vitest/vitest.mjs run test/generation-build-approval.integration.test.js --reporter=verbose --reporter=json --outputFile=tar-evidence/base-powershell.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify candidate has the same installer test and dependencies
+        run: |
+          git diff --exit-code $env:BASE_SHA $env:CANDIDATE_SHA -- package.json package-lock.json .npmrc test/generation-build-approval.integration.test.js packages/dsh-desktop-market-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git checkout --detach $env:CANDIDATE_SHA
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((git rev-parse HEAD) -ne $env:CANDIDATE_SHA) { throw 'Candidate SHA mismatch' }
+      - name: Run the unchanged test on the final candidate in PowerShell
+        run: |
+          node node_modules/vitest/vitest.mjs run test/generation-build-approval.integration.test.js --reporter=verbose --reporter=json --outputFile=tar-evidence/candidate-powershell.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-tar-baseline
+          path: tar-evidence/
+          if-no-files-found: warn
+          retention-days: 14
