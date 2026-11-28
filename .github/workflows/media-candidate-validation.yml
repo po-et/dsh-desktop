@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE_SHA: c6ac541531442d52803b17700e8f0469adc37e89
+  CANDIDATE_SHA: 06869f39ed3545efcc658456e699476368d1cb65
   BASE_SHA: 947e92763f129529a17f836519487e3f024058be
 
 jobs:
@@ -28,8 +28,8 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: c6ac541531442d52803b17700e8f0469adc37e89
-          fetch-depth: 2
+          ref: 06869f39ed3545efcc658456e699476368d1cb65
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -90,6 +90,7 @@ jobs:
           const originalMedia = get('baseline', 'media')
           assert.equal(originalMedia.status, 1, 'Original media behavior must reproduce the defect')
           assert.equal(originalMedia.failed, 1)
+          assert.match(originalMedia.log, /PASS http-control/, 'The same media fixture must first work over direct HTTP')
           assert.match(originalMedia.log, /Media did not seek|"seekableEnd":0/, 'Baseline must fail on seeking, not missing tools or a crashed runtime')
           for (const suite of ['http', 'media']) {
             const fixed = get('candidate', suite)
@@ -111,19 +112,45 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Confirm generated sources unchanged
+        if: always()
+        run: git diff --exit-code -- packages/ppt-runtime scripts/ppt
+
+  project-gates:
+    if: github.repository == 'po-et/dsh-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 06869f39ed3545efcc658456e699476368d1cb65
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify exact candidate
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Install exact project dependencies
+        run: npm ci --no-audit --no-fund
       - name: Build project without packaging
-        if: runner.os == 'Windows'
         id: build
         run: npm run build
       - name: Typecheck project
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm run typecheck
       - name: Run upstream Windows parallel test group
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-parallel --reporter=verbose
         timeout-minutes: 20
       - name: Run upstream Windows serial test group
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-serial --reporter=verbose
         timeout-minutes: 20
       - name: Confirm generated sources unchanged
