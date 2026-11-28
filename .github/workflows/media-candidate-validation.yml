@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -39,28 +39,10 @@ jobs:
           git rev-parse HEAD
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           git show --no-patch --format=fuller "$BASE_SHA"
-      - name: Install isolated test tools
+      - name: Install exact project dependencies
         run: |
-          node <<'NODE'
-          const fs = require('node:fs')
-          const path = require('node:path')
-          const root = path.join(process.env.RUNNER_TEMP, 'dsh-media-tools')
-          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'))
-          const dependencies = Object.fromEntries(['electron', 'vitest', 'vite', 'esbuild'].map(name => [name, lock.packages[`node_modules/${name}`].version]))
-          console.log('Pinned test tools from candidate lockfile', dependencies)
-          fs.mkdirSync(root, { recursive: true })
-          fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'dsh-media-validation-tools', version: '1.0.0', private: true,
-            dependencies }))
-          NODE
-          cd "$RUNNER_TEMP/dsh-media-tools"
-          npm install --no-audit --no-fund --logs-dir "$RUNNER_TEMP/npm-media-logs"
-          cd "$GITHUB_WORKSPACE"
-          node <<'NODE'
-          const fs = require('node:fs')
-          const path = require('node:path')
-          fs.symlinkSync(path.join(process.env.RUNNER_TEMP, 'dsh-media-tools', 'node_modules'), 'node_modules', process.platform === 'win32' ? 'junction' : 'dir')
-          console.log('Node', process.version, 'platform', process.platform, process.arch)
-          NODE
+          npm ci --no-audit --no-fund --logs-dir "$RUNNER_TEMP/npm-media-logs"
+          node -e 'console.log("Node", process.version, "platform", process.platform, process.arch)'
       - name: Compare baseline and candidate through real HTTP and Electron
         run: |
           node --input-type=module <<'NODE'
@@ -74,7 +56,7 @@ jobs:
           const baseline = execFileSync('git', ['show', `${process.env.BASE_SHA}:${production}`])
           const output = resolve('media-evidence')
           mkdirSync(output, { recursive: true })
-          const cli = join(process.env.RUNNER_TEMP, 'dsh-media-tools', 'node_modules', 'vitest', 'vitest.mjs')
+          const cli = resolve('node_modules/vitest/vitest.mjs')
           const records = []
           try {
             for (const [phase, source] of [['baseline', baseline], ['candidate', candidate]]) {
@@ -129,41 +111,19 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  project-gates:
-    if: github.repository == 'po-et/dsh-desktop'
-    needs: media
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - name: Preserve source line endings
-        shell: bash
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          ref: c6ac541531442d52803b17700e8f0469adc37e89
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Verify exact candidate
-        shell: bash
-        run: |
-          git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-      - name: Install project dependencies
-        run: npm ci --no-audit --no-fund
       - name: Build project without packaging
+        if: runner.os == 'Windows'
         id: build
         run: npm run build
       - name: Typecheck project
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
         run: npm run typecheck
       - name: Run upstream Windows parallel test group
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-parallel --reporter=verbose
         timeout-minutes: 20
       - name: Run upstream Windows serial test group
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
         run: npm test -- --mode windows-serial --reporter=verbose
         timeout-minutes: 20
       - name: Confirm generated sources unchanged
