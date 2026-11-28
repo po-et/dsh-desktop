@@ -1,0 +1,153 @@
+name: Fork media candidate validation
+
+on:
+  push:
+    branches: [ci/media-content-length-20261128]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: c6ac541531442d52803b17700e8f0469adc37e89
+  BASE_SHA: 947e92763f129529a17f836519487e3f024058be
+
+jobs:
+  media:
+    if: github.repository == 'po-et/dsh-desktop'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: c6ac541531442d52803b17700e8f0469adc37e89
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify exact candidate
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git show --no-patch --format=fuller "$BASE_SHA"
+      - name: Install isolated test tools
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh-media-tools" --no-audit --no-fund electron@44.7.0 vitest@4.1.10 esbuild@0.25.12
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          fs.symlinkSync(path.join(process.env.RUNNER_TEMP, 'dsh-media-tools', 'node_modules'), 'node_modules', process.platform === 'win32' ? 'junction' : 'dir')
+          console.log('Node', process.version, 'platform', process.platform, process.arch)
+          NODE
+      - name: Compare baseline and candidate through real HTTP and Electron
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { execFileSync, spawnSync } from 'node:child_process'
+          import { createHash } from 'node:crypto'
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          const production = 'src/main/shell/window/web-document.ts'
+          const candidate = readFileSync(production)
+          const baseline = execFileSync('git', ['show', `${process.env.BASE_SHA}:${production}`])
+          const output = resolve('media-evidence')
+          mkdirSync(output, { recursive: true })
+          const cli = join(process.env.RUNNER_TEMP, 'dsh-media-tools', 'node_modules', 'vitest', 'vitest.mjs')
+          const records = []
+          try {
+            for (const [phase, source] of [['baseline', baseline], ['candidate', candidate]]) {
+              writeFileSync(production, source)
+              const hash = createHash('sha256').update(source).digest('hex')
+              console.log('SOURCE', phase, hash)
+              for (const [suite, file] of [['http', 'test/shell/web-request.test.ts'], ['media', 'test/shell/web-media-electron.test.ts']]) {
+                const reportPath = join(output, `${phase}-${suite}.json`)
+                const result = spawnSync(process.execPath, [cli, 'run', file, '--reporter=verbose', '--reporter=json', `--outputFile=${reportPath}`], {
+                  encoding: 'utf8', timeout: 60_000, maxBuffer: 10_000_000
+                })
+                const log = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+                writeFileSync(join(output, `${phase}-${suite}.log`), log)
+                console.log(log)
+                const report = JSON.parse(readFileSync(reportPath, 'utf8'))
+                records.push({ phase, suite, sourceHash: hash, status: result.status, signal: result.signal,
+                  passed: report.numPassedTests, failed: report.numFailedTests, total: report.numTotalTests, log })
+              }
+            }
+          } finally {
+            writeFileSync(production, candidate)
+          }
+          writeFileSync(join(output, 'summary.json'), JSON.stringify({ candidate: process.env.CANDIDATE_SHA,
+            base: process.env.BASE_SHA, platform: process.platform, node: process.version,
+            records: records.map(({ log, ...record }) => record) }, null, 2))
+          const get = (phase, suite) => records.find(record => record.phase === phase && record.suite === suite)
+          const originalHttp = get('baseline', 'http')
+          assert.equal(originalHttp.status, 1, 'Original HTTP behavior must reproduce the defect')
+          assert.equal(originalHttp.failed, 3)
+          assert.equal(originalHttp.passed, 4)
+          const originalMedia = get('baseline', 'media')
+          assert.equal(originalMedia.status, 1, 'Original media behavior must reproduce the defect')
+          assert.equal(originalMedia.failed, 1)
+          assert.match(originalMedia.log, /Media did not seek|"seekableEnd":0/, 'Baseline must fail on seeking, not missing tools or a crashed runtime')
+          for (const suite of ['http', 'media']) {
+            const fixed = get('candidate', suite)
+            assert.equal(fixed.status, 0, `${suite} candidate must pass`)
+            assert.equal(fixed.failed, 0)
+            assert.equal(fixed.passed, suite === 'http' ? 7 : 1)
+          }
+          NODE
+      - name: Confirm candidate source restored
+        if: always()
+        run: git diff --exit-code -- src/main/shell/window/web-document.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: media-red-green-${{ matrix.os }}
+          path: media-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  project-gates:
+    if: github.repository == 'po-et/dsh-desktop'
+    needs: media
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Preserve source line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: c6ac541531442d52803b17700e8f0469adc37e89
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify exact candidate
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Install project dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build project without packaging
+        run: npm run build
+      - name: Typecheck project
+        run: npm run typecheck
+      - name: Run upstream Windows parallel test group
+        run: npm test -- --mode windows-parallel --reporter=verbose
+        timeout-minutes: 20
+      - name: Run upstream Windows serial test group
+        if: ${{ !cancelled() && success() }}
+        run: npm test -- --mode windows-serial --reporter=verbose
+        timeout-minutes: 20
+      - name: Confirm generated sources unchanged
+        if: always()
+        run: git diff --exit-code -- packages/ppt-runtime scripts/ppt
