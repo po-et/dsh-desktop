@@ -45,9 +45,12 @@ jobs:
           const fs = require('node:fs')
           const path = require('node:path')
           const root = path.join(process.env.RUNNER_TEMP, 'dsh-media-tools')
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'))
+          const dependencies = Object.fromEntries(['electron', 'vitest', 'vite', 'esbuild'].map(name => [name, lock.packages[`node_modules/${name}`].version]))
+          console.log('Pinned test tools from candidate lockfile', dependencies)
           fs.mkdirSync(root, { recursive: true })
           fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'dsh-media-validation-tools', version: '1.0.0', private: true,
-            dependencies: { electron: '44.7.0', vitest: '4.1.10', esbuild: '0.25.12' } }))
+            dependencies }))
           NODE
           cd "$RUNNER_TEMP/dsh-media-tools"
           npm install --no-audit --no-fund --logs-dir "$RUNNER_TEMP/npm-media-logs"
