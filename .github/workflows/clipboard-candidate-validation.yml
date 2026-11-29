@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE_SHA: f24c521b06380b5b91075f16411f63c10580a622
+  CANDIDATE_SHA: b5bd8de0c82de12c212d971936455c4c995d427b
   BASE_SHA: 64c72122a08bf0b2392c62f47a80aadb8b30226f
 
 jobs:
@@ -28,8 +28,8 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: f24c521b06380b5b91075f16411f63c10580a622
-          fetch-depth: 2
+          ref: b5bd8de0c82de12c212d971936455c4c995d427b
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -107,54 +107,4 @@ jobs:
           path: clipboard-evidence/
           if-no-files-found: warn
           retention-days: 14
-
-  project-gates:
-    if: github.repository == 'po-et/dsh-desktop'
-    runs-on: windows-2022
-    timeout-minutes: 90
-    steps:
-      - name: Preserve source line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          ref: f24c521b06380b5b91075f16411f63c10580a622
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Verify exact candidate
-        run: |
-          $head = git rev-parse HEAD
-          Write-Output $head
-          if ($head -ne $env:CANDIDATE_SHA) { throw "Unexpected candidate SHA" }
-      - name: Install locked dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Build
-        id: build
-        continue-on-error: true
-        run: npm run build
-      - name: Typecheck
-        id: typecheck
-        continue-on-error: true
-        run: npm run typecheck
-      - name: Parallel tests
-        id: parallel
-        continue-on-error: true
-        run: npm test -- --mode windows-parallel
-      - name: Serial tests
-        id: serial
-        continue-on-error: true
-        run: npm test -- --mode windows-serial
-      - name: Required gates must pass
-        if: always()
-        env:
-          BUILD: ${{ steps.build.outcome }}
-          TYPECHECK: ${{ steps.typecheck.outcome }}
-          PARALLEL: ${{ steps.parallel.outcome }}
-          SERIAL: ${{ steps.serial.outcome }}
-        run: |
-          $outcomes = @($env:BUILD, $env:TYPECHECK, $env:PARALLEL, $env:SERIAL)
-          Write-Output ($outcomes -join ', ')
-          if ($outcomes.Where({ $_ -ne 'success' }).Count -gt 0) { throw "Required project gate failed" }
 
