@@ -1,0 +1,160 @@
+name: Fork clipboard candidate validation
+
+on:
+  push:
+    branches: [ci/app-clipboard-20261129]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: f24c521b06380b5b91075f16411f63c10580a622
+  BASE_SHA: 64c72122a08bf0b2392c62f47a80aadb8b30226f
+
+jobs:
+  clipboard:
+    if: github.repository == 'po-et/dsh-desktop'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: f24c521b06380b5b91075f16411f63c10580a622
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify candidate and install locked dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git rev-parse HEAD
+          git show --no-patch --format=fuller "$BASE_SHA"
+          npm ci --no-audit --no-fund --logs-dir "$RUNNER_TEMP/npm-clipboard-logs"
+      - name: Compare original and candidate factory in real Electron
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { execFileSync, spawnSync } from 'node:child_process'
+          import { createHash } from 'node:crypto'
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+          import { join, resolve } from 'node:path'
+          const files = ['src/main/security-policy.ts', 'src/main/shell/app.ts']
+          const candidate = files.map(path => readFileSync(path))
+          const baseline = files.map(path => execFileSync('git', ['show', process.env.BASE_SHA + ':' + path]))
+          const output = resolve('clipboard-evidence')
+          mkdirSync(output, { recursive: true })
+          const records = []
+          try {
+            for (const [phase, sources] of [['baseline', baseline], ['candidate', candidate]]) {
+              const hashes = files.map((path, index) => {
+                writeFileSync(path, sources[index])
+                return { path, sha256: createHash('sha256').update(sources[index]).digest('hex') }
+              })
+              console.log('SOURCE', phase, JSON.stringify(hashes))
+              for (const [suite, paths] of [
+                ['unit', ['test/security-policy.test.ts', 'test/window-permissions.test.mjs', 'test/shell/main-window-permissions.test.ts']],
+                ['electron', ['test/shell/clipboard-electron.test.ts']]
+              ]) {
+                const reportPath = join(output, phase + '-' + suite + '.json')
+                const result = spawnSync(process.execPath, [resolve('node_modules/vitest/vitest.mjs'), 'run', ...paths,
+                  '--reporter=verbose', '--reporter=json', '--outputFile=' + reportPath], {
+                    encoding: 'utf8', timeout: 70_000, maxBuffer: 10_000_000
+                  })
+                const log = (result.stdout ?? '') + '\n' + (result.stderr ?? '')
+                writeFileSync(join(output, phase + '-' + suite + '.log'), log)
+                console.log(log)
+                const report = JSON.parse(readFileSync(reportPath, 'utf8'))
+                records.push({ phase, suite, hashes, status: result.status, signal: result.signal,
+                  passed: report.numPassedTests, failed: report.numFailedTests, log })
+              }
+            }
+          } finally {
+            files.forEach((path, index) => writeFileSync(path, candidate[index]))
+          }
+          writeFileSync(join(output, 'summary.json'), JSON.stringify({ candidate: process.env.CANDIDATE_SHA,
+            base: process.env.BASE_SHA, node: process.version, platform: process.platform,
+            records: records.map(({ log, ...record }) => record) }, null, 2))
+          const get = (phase, suite) => records.find(record => record.phase === phase && record.suite === suite)
+          assert.equal(get('baseline', 'unit').failed, 5)
+          assert.equal(get('baseline', 'unit').passed, 11)
+          const original = get('baseline', 'electron')
+          assert.equal(original.status, 1)
+          assert.match(original.log, /"stage":"legacy-control","ok":true/)
+          assert.match(original.log, /"stage":"main-pairing-open","ok":false/)
+          for (const suite of ['unit', 'electron']) {
+            assert.equal(get('candidate', suite).status, 0, suite + ' candidate must pass')
+            assert.equal(get('candidate', suite).failed, 0)
+          }
+          NODE
+      - name: Confirm candidate restored
+        if: always()
+        run: git diff --exit-code -- src/main/security-policy.ts src/main/shell/app.ts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clipboard-red-green-${{ matrix.os }}
+          path: clipboard-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  project-gates:
+    if: github.repository == 'po-et/dsh-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: f24c521b06380b5b91075f16411f63c10580a622
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify exact candidate
+        run: |
+          $head = git rev-parse HEAD
+          Write-Output $head
+          if ($head -ne $env:CANDIDATE_SHA) { throw "Unexpected candidate SHA" }
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build
+        id: build
+        continue-on-error: true
+        run: npm run build
+      - name: Typecheck
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck
+      - name: Parallel tests
+        id: parallel
+        continue-on-error: true
+        run: npm test -- --mode windows-parallel
+      - name: Serial tests
+        id: serial
+        continue-on-error: true
+        run: npm test -- --mode windows-serial
+      - name: Required gates must pass
+        if: always()
+        env:
+          BUILD: ${{ steps.build.outcome }}
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          PARALLEL: ${{ steps.parallel.outcome }}
+          SERIAL: ${{ steps.serial.outcome }}
+        run: |
+          $outcomes = @($env:BUILD, $env:TYPECHECK, $env:PARALLEL, $env:SERIAL)
+          Write-Output ($outcomes -join ', ')
+          if ($outcomes.Where({ $_ -ne 'success' }).Count -gt 0) { throw "Required project gate failed" }
+
