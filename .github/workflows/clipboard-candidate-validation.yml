@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  CANDIDATE_SHA: b5bd8de0c82de12c212d971936455c4c995d427b
+  CANDIDATE_SHA: 3165c9e127e8c29afe3d179784fe72b7ab0abbc1
   BASE_SHA: 64c72122a08bf0b2392c62f47a80aadb8b30226f
 
 jobs:
@@ -28,8 +28,8 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: b5bd8de0c82de12c212d971936455c4c995d427b
-          fetch-depth: 4
+          ref: 3165c9e127e8c29afe3d179784fe72b7ab0abbc1
+          fetch-depth: 8
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -107,4 +107,43 @@ jobs:
           path: clipboard-evidence/
           if-no-files-found: warn
           retention-days: 14
+
+  affected-gates:
+    if: github.repository == 'po-et/dsh-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: 3165c9e127e8c29afe3d179784fe72b7ab0abbc1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify exact candidate
+        run: |
+          $head = git rev-parse HEAD
+          Write-Output $head
+          if ($head -ne $env:CANDIDATE_SHA) { throw "Unexpected candidate SHA" }
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        id: typecheck
+        continue-on-error: true
+        run: npm run typecheck
+      - name: Serial tests
+        id: serial
+        continue-on-error: true
+        run: npm test -- --mode windows-serial
+      - name: Affected gates must pass
+        if: always()
+        env:
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          SERIAL: ${{ steps.serial.outcome }}
+        run: |
+          Write-Output "$env:TYPECHECK, $env:SERIAL"
+          if ($env:TYPECHECK -ne 'success' -or $env:SERIAL -ne 'success') { throw "Affected gate failed" }
 
